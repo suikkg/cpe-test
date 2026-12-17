@@ -708,13 +708,50 @@ impl MonitorMgr {
 // ---------------- 独立连续监控（不依赖 agent/master 子网测试流程） ----------------
 
 pub struct ContinuousOpts<'a> {
-    pub iface: &'a str,
+    pub ifaces: &'a [String],
     pub interval_secs: u64,
     pub duration_secs: u64,
     pub csv_path: Option<&'a str>,
+    pub csv_dir: Option<&'a str>,
+}
+
+#[derive(Clone, Debug)]
+struct ContinuousRecord {
+    time: String,
+    iface: String,
+    speed_mbps: f64,
+}
+
+struct ContinuousNic {
+    iface: String,
+    old_bytes: u64,
+    old_time: Instant,
+    records: Vec<(String, f64)>,
+    errors: usize,
 }
 
 pub fn run_continuous(opts: &ContinuousOpts) -> Result<(), String> {
+    if opts.ifaces.is_empty() {
+        return Err("至少需要选择一块网卡".into());
+    }
+    if opts.interval_secs == 0 {
+        return Err("采样间隔必须大于 0 秒".into());
+    }
+
+    let mut unique_ifaces: Vec<String> = Vec::new();
+    for iface in opts.ifaces {
+        let iface = iface.trim();
+        if iface.is_empty() {
+            return Err("网卡名不能为空".into());
+        }
+        if !unique_ifaces
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(iface))
+        {
+            unique_ifaces.push(iface.to_string());
+        }
+    }
+
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
     ctrlc::set_handler(move || {
@@ -724,25 +761,71 @@ pub fn run_continuous(opts: &ContinuousOpts) -> Result<(), String> {
 
     let clock = SystemClock;
     let t_start = clock.now();
-    let mut old_bytes = read_rx_bytes(opts.iface)?;
-    let mut old_time = t_start;
+    let mut nics = unique_ifaces
+        .into_iter()
+        .map(|iface| {
+            let old_bytes = read_rx_bytes(&iface)?;
+            Ok(ContinuousNic {
+                iface,
+                old_bytes,
+                old_time: clock.now(),
+                records: Vec::new(),
+                errors: 0,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let wait = Duration::from_secs(opts.interval_secs);
-    let mut records: Vec<(String, f64)> = Vec::new();
+    let mut records: Vec<ContinuousRecord> = Vec::new();
+
+    let split_paths = if let Some(dir) = opts.csv_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建 CSV 目录 {dir:?} 失败: {e}"))?;
+        Some(interface_csv_paths(
+            dir,
+            &nics.iter().map(|nic| nic.iface.clone()).collect::<Vec<_>>(),
+        ))
+    } else {
+        None
+    };
+    if let (Some(csv_path), Some(paths)) = (opts.csv_path, split_paths.as_ref()) {
+        if paths
+            .iter()
+            .any(|(_, path)| std::path::Path::new(path) == std::path::Path::new(csv_path))
+        {
+            return Err("总 CSV 路径与某个网卡 CSV 路径相同，请改用不同路径".into());
+        }
+    }
 
     if let Some(p) = opts.csv_path {
-        if !std::path::Path::new(p).exists() {
-            std::fs::write(p, "\u{FEFF}Time,Speed(Mbps)\n")
-                .map_err(|e| format!("创建CSV失败: {e}"))?;
+        let header = if nics.len() == 1 {
+            "\u{FEFF}Time,Speed(Mbps)\n"
+        } else {
+            "\u{FEFF}Time,Interface,Speed(Mbps)\n"
+        };
+        std::fs::write(p, header).map_err(|e| format!("创建 CSV 失败: {e}"))?;
+    }
+    if let Some(paths) = split_paths.as_ref() {
+        for (_, path) in paths {
+            std::fs::write(path, "\u{FEFF}Time,Speed(Mbps)\n")
+                .map_err(|e| format!("创建网卡 CSV {path:?} 失败: {e}"))?;
         }
     }
 
     println!(
-        "\n网卡: [{}]  间隔: {}s  按 Ctrl+C 停止\n",
-        opts.iface, opts.interval_secs
+        "\n网卡: {}  间隔: {}s  按 Ctrl+C 停止\n",
+        nics.iter()
+            .map(|nic| nic.iface.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        opts.interval_secs
     );
-    // 表头含中文（每个汉字占 2 列），宽度按显示列数补偿，与下方数据列对齐
-    println!("{:<18} {:>10}", "时间", "速率(Mbps)");
-    println!("{}", "-".repeat(34));
+    if nics.len() == 1 {
+        println!("{:<18} {:>10}", "时间", "速率(Mbps)");
+        println!("{}", "-".repeat(34));
+    } else {
+        println!("{:<20} {:<24} {:>12}", "时间", "网卡", "速率(Mbps)");
+        println!("{}", "-".repeat(60));
+    }
+    let single_nic = nics.len() == 1;
 
     loop {
         std::thread::sleep(wait);
@@ -756,64 +839,261 @@ pub fn run_continuous(opts: &ContinuousOpts) -> Result<(), String> {
             break;
         }
 
-        match read_rx_bytes(opts.iface) {
-            Ok(new_bytes) => {
-                let now = clock.now();
-                let dt = (now - old_time).as_secs_f64().max(0.001);
-                let delta = new_bytes.saturating_sub(old_bytes);
-                let mbps = delta as f64 * 8.0 / dt / 1_000_000.0;
-
-                let t = crate::util::now_full();
-                println!("{:<20} {:>12.2}", t, mbps);
-                records.push((t.clone(), mbps));
-
-                if let Some(p) = opts.csv_path {
-                    let mut f = std::fs::OpenOptions::new()
-                        .append(true)
-                        .open(p)
-                        .map_err(|e| format!("打开CSV失败: {e}"))?;
-                    writeln!(f, "{},{:.2}", t, mbps).map_err(|e| format!("写入CSV失败: {e}"))?;
+        for nic in &mut nics {
+            match read_rx_bytes(&nic.iface) {
+                Ok(new_bytes) => {
+                    let now = clock.now();
+                    let dt = now
+                        .saturating_duration_since(nic.old_time)
+                        .as_secs_f64()
+                        .max(0.001);
+                    let delta = new_bytes.saturating_sub(nic.old_bytes);
+                    let mbps = delta as f64 * 8.0 / dt / 1_000_000.0;
+                    let t = crate::util::now_full();
+                    if single_nic {
+                        println!("{:<20} {:>12.2}", t, mbps);
+                    } else {
+                        println!("{:<20} {:<24} {:>12.2}", t, nic.iface, mbps);
+                    }
+                    nic.records.push((t.clone(), mbps));
+                    records.push(ContinuousRecord {
+                        time: t.clone(),
+                        iface: nic.iface.clone(),
+                        speed_mbps: mbps,
+                    });
+                    if let Some(p) = opts.csv_path {
+                        let mut f = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(p)
+                            .map_err(|e| format!("打开 CSV 失败: {e}"))?;
+                        if single_nic {
+                            writeln!(f, "{t},{mbps:.2}")
+                        } else {
+                            writeln!(f, "{},{},{:.2}", csv_field(&t), csv_field(&nic.iface), mbps)
+                        }
+                        .map_err(|e| format!("写入 CSV 失败: {e}"))?;
+                    }
+                    if let Some(paths) = split_paths.as_ref() {
+                        if let Some((_, path)) = paths.iter().find(|(iface, _)| iface == &nic.iface)
+                        {
+                            let mut f = std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(path)
+                                .map_err(|e| format!("打开网卡 CSV {path:?} 失败: {e}"))?;
+                            writeln!(f, "{},{:.2}", csv_field(&t), mbps)
+                                .map_err(|e| format!("写入网卡 CSV 失败: {e}"))?;
+                        }
+                    }
+                    nic.old_bytes = new_bytes;
+                    nic.old_time = now;
                 }
-
-                old_bytes = new_bytes;
-                old_time = now;
+                Err(error) => {
+                    nic.errors += 1;
+                    eprintln!("读取网卡 {} 数据失败: {error}", nic.iface);
+                }
             }
-            Err(e) => eprintln!("读取网卡数据失败: {e}"),
         }
     }
 
-    if records.is_empty() {
+    if records.is_empty() && nics.len() == 1 {
         println!("\n未捕获到数据");
         return Ok(());
     }
+    if records.is_empty() {
+        println!("\n没有捕获到有效数据；各网卡读取错误数见下方摘要。");
+    }
 
-    let speeds: Vec<f64> = records.iter().map(|r| r.1).collect();
-    let avg = speeds.iter().sum::<f64>() / speeds.len() as f64;
-    let max = speeds.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-    let min = speeds.iter().fold(f64::INFINITY, |a, &b| a.min(b));
     let elapsed = clock.now().saturating_duration_since(t_start).as_secs();
 
-    println!("\n{}", "=".repeat(50));
-    println!("网卡: {}", opts.iface);
-    println!("时长: {}s ({} 次采样)", elapsed, records.len());
-    println!("平均: {:.2} Mbps", avg);
-    println!("峰值: {:.2} Mbps", max);
-    println!("最低: {:.2} Mbps", min);
-
-    if let Some(p) = opts.csv_path {
-        rewrite_csv_with_header(
-            p,
-            opts.iface,
-            opts.interval_secs,
-            elapsed,
+    println!("\n{}", "=".repeat(60));
+    println!("监控时长: {elapsed}s");
+    for nic in &nics {
+        if nic.records.is_empty() {
+            println!(
+                "网卡 {}：没有有效样本，读取失败 {} 次",
+                nic.iface, nic.errors
+            );
+            continue;
+        }
+        let (avg, max, min) = speed_summary(&nic.records);
+        println!(
+            "网卡 {}：{} 次采样，平均 {:.2} Mbps，峰值 {:.2} Mbps，最低 {:.2} Mbps，读取失败 {} 次",
+            nic.iface,
+            nic.records.len(),
             avg,
             max,
-            &records,
-        )?;
+            min,
+            nic.errors
+        );
+    }
+
+    if let Some(p) = opts.csv_path {
+        if nics.len() == 1 {
+            let (avg, max, _) = speed_summary(&nics[0].records);
+            rewrite_csv_with_header(
+                p,
+                &nics[0].iface,
+                opts.interval_secs,
+                elapsed,
+                avg,
+                max,
+                &nics[0].records,
+            )?;
+        } else {
+            rewrite_combined_csv(p, &nics, opts.interval_secs, elapsed, &records)?;
+        }
         println!("CSV : {}", p);
+    }
+    if let Some(paths) = split_paths.as_ref() {
+        for (nic, (_, path)) in nics.iter().zip(paths) {
+            if nic.records.is_empty() {
+                continue;
+            }
+            let (avg, max, _) = speed_summary(&nic.records);
+            rewrite_csv_with_header(
+                path,
+                &nic.iface,
+                opts.interval_secs,
+                elapsed,
+                avg,
+                max,
+                &nic.records,
+            )?;
+            println!("CSV [{}]: {}", nic.iface, path);
+        }
     }
 
     Ok(())
+}
+
+fn speed_summary(records: &[(String, f64)]) -> (f64, f64, f64) {
+    let mut sum = 0.0;
+    let mut max = f64::NEG_INFINITY;
+    let mut min = f64::INFINITY;
+    for (_, speed) in records {
+        sum += speed;
+        max = max.max(*speed);
+        min = min.min(*speed);
+    }
+    (sum / records.len() as f64, max, min)
+}
+
+fn rewrite_combined_csv(
+    path: &str,
+    nics: &[ContinuousNic],
+    interval: u64,
+    duration: u64,
+    records: &[ContinuousRecord],
+) -> Result<(), String> {
+    let mut f = std::fs::File::create(path).map_err(|e| format!("重写 CSV 失败: {e}"))?;
+    writeln!(f, "\u{FEFF}# === CPE NIC Monitor Report ===").map_err(|e| e.to_string())?;
+    writeln!(
+        f,
+        "# Interfaces,{}",
+        nics.iter()
+            .map(|nic| csv_field(&nic.iface))
+            .collect::<Vec<_>>()
+            .join(";")
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(f, "# Interval,{}s", interval).map_err(|e| e.to_string())?;
+    writeln!(f, "# Duration,{}s", duration).map_err(|e| e.to_string())?;
+    for nic in nics {
+        if nic.records.is_empty() {
+            writeln!(
+                f,
+                "# {},Samples,0,ReadErrors,{}",
+                csv_field(&nic.iface),
+                nic.errors
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let (avg, max, min) = speed_summary(&nic.records);
+            writeln!(f, "# {},Samples,{},Average(Mbps),{:.2},Peak(Mbps),{:.2},Minimum(Mbps),{:.2},ReadErrors,{}",
+                csv_field(&nic.iface), nic.records.len(), avg, max, min, nic.errors)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    writeln!(f, "# ================================").map_err(|e| e.to_string())?;
+    writeln!(f, "Time,Interface,Speed(Mbps)").map_err(|e| e.to_string())?;
+    for record in records {
+        writeln!(
+            f,
+            "{},{},{:.2}",
+            csv_field(&record.time),
+            csv_field(&record.iface),
+            record.speed_mbps
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn interface_csv_paths(dir: &str, ifaces: &[String]) -> Vec<(String, String)> {
+    let mut used = std::collections::HashSet::new();
+    ifaces
+        .iter()
+        .enumerate()
+        .map(|(index, iface)| {
+            let mut stem = safe_iface_filename(iface);
+            let mut unique = stem.to_ascii_lowercase();
+            if !used.insert(unique.clone()) {
+                stem = format!("{stem}-{}", index + 1);
+                unique = stem.to_ascii_lowercase();
+                while !used.insert(unique.clone()) {
+                    stem.push('_');
+                    unique = stem.to_ascii_lowercase();
+                }
+            }
+            (
+                iface.clone(),
+                std::path::Path::new(dir)
+                    .join(format!("{stem}.csv"))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn safe_iface_filename(iface: &str) -> String {
+    let mut stem = iface
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    while matches!(stem.chars().last(), Some('.' | ' ')) {
+        stem.pop();
+    }
+    if stem.is_empty() {
+        stem.push_str("nic");
+    }
+    let reserved = ["CON", "PRN", "AUX", "NUL"];
+    let upper = stem.to_ascii_uppercase();
+    if reserved.contains(&upper.as_str())
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    {
+        stem.insert(0, '_');
+    }
+    stem
+}
+
+fn csv_field(value: &str) -> String {
+    if value
+        .chars()
+        .any(|ch| matches!(ch, ',' | '"' | '\n' | '\r'))
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 fn rewrite_csv_with_header(
@@ -827,7 +1107,7 @@ fn rewrite_csv_with_header(
 ) -> Result<(), String> {
     let mut f = std::fs::File::create(path).map_err(|e| format!("重写CSV失败: {e}"))?;
     writeln!(f, "\u{FEFF}# === CPE NIC Monitor Report ===").map_err(|e| format!("{e}"))?;
-    writeln!(f, "# Interface,{}", iface).map_err(|e| format!("{e}"))?;
+    writeln!(f, "# Interface,{}", csv_field(iface)).map_err(|e| format!("{e}"))?;
     writeln!(f, "# Interval,{}s", interval).map_err(|e| format!("{e}"))?;
     writeln!(f, "# Duration,{}s", duration).map_err(|e| format!("{e}"))?;
     writeln!(f, "# Average (Mbps),{:.2}", avg).map_err(|e| format!("{e}"))?;
@@ -1409,5 +1689,44 @@ en0        1500  192.168.8     192.168.8.100     9219567     - 9083840014  52962
         assert!(mgr.inner.lock().unwrap().contains_key("mon-live"));
 
         assert!(mgr.status("missing-monitor").is_err());
+    }
+
+    #[test]
+    fn monitor_csv_fields_escape_commas_quotes_and_newlines() {
+        assert_eq!(super::csv_field("eth0"), "eth0");
+        assert_eq!(super::csv_field("USB, Ethernet"), "\"USB, Ethernet\"");
+        assert_eq!(super::csv_field("Wi\"Fi"), "\"Wi\"\"Fi\"");
+    }
+
+    #[test]
+    fn per_interface_csv_filenames_are_safe_and_collision_free() {
+        let ifaces = vec![
+            "Ethernet/USB".to_string(),
+            "Ethernet:USB".to_string(),
+            "CON".to_string(),
+        ];
+        let paths = super::interface_csv_paths("monitor_logs", &ifaces);
+        let expected = |name: &str| {
+            std::path::Path::new("monitor_logs")
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(paths[0].1, expected("Ethernet_USB.csv"));
+        assert_ne!(
+            paths[0].1.to_ascii_lowercase(),
+            paths[1].1.to_ascii_lowercase()
+        );
+        assert_eq!(paths[2].1, expected("_CON.csv"));
+    }
+
+    #[test]
+    fn multi_interface_rate_summary_is_per_interface() {
+        let records = vec![
+            ("t1".to_string(), 10.0),
+            ("t2".to_string(), 30.0),
+            ("t3".to_string(), 20.0),
+        ];
+        assert_eq!(super::speed_summary(&records), (20.0, 30.0, 10.0));
     }
 }

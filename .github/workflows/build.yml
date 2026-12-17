@@ -671,19 +671,17 @@ jobs:
           # 版本号手写，跟着 release: 提交一起改（见上面 files: 那样短的输入
           # 才可以用表达式）。
           body: |
-            cpe_test v6.8.1 报告与速率统计实机验收修复。
+            cpe_test v6.9.0 命令行 monitor 多网卡采样与 CSV 记录。
 
             ## 更新内容
 
-            - 无 PASS/RATE_FAIL 单元时，子网报告显示「暂无验收结论」，不再显示 0/0 = 0.0%。
-            - 内环报告区分整计划遍次与单项重复，避免多轮都显示第 1 轮。
-            - 内环归档和状态 API 补齐背景截止时刻及计分窗口起止，支持原始 RX 样本独立复算；速率与判定算法保持不变。
-            - 真机用例增加 UI/报告截图、TCP/UDP 双向门限通过和失败、RESUME、错误统计口与工具兜底检查。
+            - 命令行 monitor 支持重复指定多块网卡，交互模式支持序号多选并记忆网卡集合。
+            - 多网卡总 CSV 使用长表格式，便于按网卡筛选和绘图；`--csv-dir` 可另存逐网卡 CSV。
+            - 每块网卡独立采样、统计平均/峰值/最低值和读取错误，不混加不同接口速率。
 
             ## 验证与范围
 
-            执行 Rust 全量测试、原生及 Windows MSVC 全目标严格 Clippy、前端单测、构建/产物校验与 Chromium 回归。
-            Windows/CPE 实流量验收结果及未覆盖范围见 docs/testing/report-ui-rate-acceptance-2026-10-15.md。
+            执行 Rust 全量测试、原生及 Windows MSVC 全目标严格 Clippy、前端 570 项单测、构建/产物校验与 Chromium 29 项回归；多网卡路径由 Rust 单测覆盖。
 
             主控和辅测机请使用同一版本。Windows 包包含 ctsTraffic 2.0.4.0；iperf3、内环所需 adb 和板侧 iperf3 按包内说明准备。三个归档的 SHA-256 见 SHA256SUMS。
           files: |

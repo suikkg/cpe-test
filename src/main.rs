@@ -167,13 +167,21 @@ fn real_main(args: Vec<String>) -> i32 {
             let interval: u64 = f.get("interval").and_then(|s| s.parse().ok()).unwrap_or(1);
             let duration: u64 = f.get("duration").and_then(|s| s.parse().ok()).unwrap_or(0);
             let csv_path = flag_value(&f, "csv");
-            let iface = flag_value(&f, "iface");
+            let csv_dir = flag_value(&f, "csv-dir");
+            let ifaces = match flag_values(&args[1..], "iface", "n") {
+                Ok(values) => values,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 2;
+                }
+            };
             run_monitor_mode(
                 &cfg,
-                iface.as_deref(),
+                &ifaces,
                 interval,
                 duration,
                 csv_path.as_deref(),
+                csv_dir.as_deref(),
             )
         }
         "ui" => {
@@ -220,7 +228,7 @@ fn real_main(args: Vec<String>) -> i32 {
             println!("  [2] 子网测试（主控命令行，逐项问答）");
             println!("  [3] 辅测 agent（被控端，先在那台上启动）");
             println!("  [4] 只看本机网卡识别结果");
-            println!("  [5] 独立网卡速率监控（单机观察链路速率，按 Ctrl+C 停止）");
+            println!("  [5] 独立网卡速率监控（可多选，按 Ctrl+C 停止）");
             let c = ask("选择(回车=默认1): ");
             match c.trim() {
                 "2" => run_master(MasterOpts::default()),
@@ -242,7 +250,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 }
                 "5" => {
                     let (cfg, _) = config::load_config(None);
-                    run_monitor_mode(&cfg, None, 1, 0, None)
+                    run_monitor_mode(&cfg, &[], 1, 0, None, None)
                 }
                 _ => master::webui::run(master::webui::UiOpts {
                     bind: "127.0.0.1".into(),
@@ -263,17 +271,19 @@ fn real_main(args: Vec<String>) -> i32 {
     }
 }
 
-/// 独立网卡速率监控：交互选择网卡（或指定 iface）后连续采样，Ctrl+C 停止。
+/// 独立网卡速率监控：交互选择多块网卡（或重复指定 iface）后连续采样，Ctrl+C 停止。
 fn run_monitor_mode(
     cfg: &config::Config,
-    iface_override: Option<&str>,
+    iface_overrides: &[String],
     interval: u64,
     duration: u64,
     csv_path: Option<&str>,
+    csv_dir: Option<&str>,
 ) -> i32 {
-    let iface: String = if let Some(name) = iface_override {
-        let _ = std::fs::write(".cpe_monitor_iface", name);
-        name.to_string()
+    let ifaces: Vec<String> = if !iface_overrides.is_empty() {
+        let selected = deduplicate_ifaces(iface_overrides.iter().cloned());
+        save_monitor_ifaces(&selected);
+        selected
     } else {
         let info = nic::scan_host(&cfg.ipv4_prefixes);
         let ifs = &info.interfaces;
@@ -284,13 +294,15 @@ fn run_monitor_mode(
             );
             return 1;
         }
-        let saved = std::fs::read_to_string(".cpe_monitor_iface")
-            .ok()
-            .map(|s| s.trim().to_string());
-        let saved_idx = saved
-            .as_ref()
-            .and_then(|s| ifs.iter().position(|n| n.name.eq_ignore_ascii_case(s)));
-        // 始终展示网卡列表
+        let saved = load_monitor_ifaces();
+        let saved_indices: Vec<usize> = saved
+            .iter()
+            .filter_map(|name| {
+                ifs.iter()
+                    .position(|nic| nic.name.eq_ignore_ascii_case(name))
+                    .map(|index| index + 1)
+            })
+            .collect();
         println!("{}", nic::format_nic_table("【本机】", &info));
         for (i, n) in ifs.iter().enumerate() {
             let mut extra = String::new();
@@ -301,52 +313,133 @@ fn run_monitor_mode(
                 extra.push_str(&format!("  {}", n.wifi_band));
             }
             println!(
-                " [{}] {}  {:<12}  {:<16}  {}",
+                " [{}]{} {}  {:<12}  {:<16}  {}",
                 i + 1,
+                if saved_indices.contains(&(i + 1)) {
+                    " ✓"
+                } else {
+                    "  "
+                },
                 n.role,
                 n.name,
                 n.ipv4,
                 extra
             );
         }
-        let (name, prompt) = if let Some(idx) = saved_idx {
-            (
-                &ifs[idx].name,
-                format!("回车使用上次网卡 [{}], 或输入序号切换: ", ifs[idx].name),
-            )
+        let default_indices = if saved_indices.is_empty() {
+            vec![1]
         } else {
-            (&ifs[0].name, "选择网卡序号(回车=1): ".to_string())
+            saved_indices
         };
-        let choice = ask(&prompt);
-        let final_name = if choice.is_empty() {
-            name.clone()
-        } else if let Ok(n) = choice.parse::<usize>() {
-            if n >= 1 && n <= ifs.len() {
-                let picked = ifs[n - 1].name.clone();
-                let _ = std::fs::write(".cpe_monitor_iface", &picked);
-                picked
-            } else {
-                name.clone()
+        let default_names = default_indices
+            .iter()
+            .map(|index| ifs[*index].name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let selected_indices = loop {
+            let choice = ask(&format!(
+                "选择网卡序号（如 1,3 或 1-3；a=全部；回车={default_names}）: "
+            ));
+            if choice.is_empty() {
+                break default_indices.clone();
             }
-        } else {
-            name.clone()
+            let parsed = if choice.eq_ignore_ascii_case("a") || choice.eq_ignore_ascii_case("all") {
+                Ok((1..=ifs.len()).collect())
+            } else {
+                console::parse_selection(&choice, ifs.len())
+            };
+            match parsed {
+                Ok(indices) if !indices.is_empty() => break indices,
+                Ok(_) => eprintln!("至少选择一块网卡。"),
+                Err(error) => eprintln!("选择无效：{error}"),
+            }
         };
-        if saved_idx.is_none() {
-            let _ = std::fs::write(".cpe_monitor_iface", &final_name);
-        }
-        final_name
+        let selected = selected_indices
+            .into_iter()
+            .map(|index| ifs[index - 1].name.clone())
+            .collect::<Vec<_>>();
+        save_monitor_ifaces(&selected);
+        selected
     };
 
     if let Err(e) = nic::monitor::run_continuous(&nic::monitor::ContinuousOpts {
-        iface: &iface,
+        ifaces: &ifaces,
         interval_secs: interval,
         duration_secs: duration,
         csv_path,
+        csv_dir,
     }) {
         eprintln!("监控错误: {e}");
         return 1;
     }
     0
+}
+
+fn deduplicate_ifaces(ifaces: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for iface in ifaces {
+        let iface = iface.trim();
+        if !iface.is_empty()
+            && !out
+                .iter()
+                .any(|seen: &String| seen.eq_ignore_ascii_case(iface))
+        {
+            out.push(iface.to_string());
+        }
+    }
+    out
+}
+
+fn load_monitor_ifaces() -> Vec<String> {
+    let saved = std::fs::read_to_string(".cpe_monitor_ifaces")
+        .ok()
+        .map(|contents| deduplicate_ifaces(contents.lines().map(str::to_string)))
+        .filter(|ifaces| !ifaces.is_empty());
+    saved.unwrap_or_else(|| {
+        std::fs::read_to_string(".cpe_monitor_iface")
+            .ok()
+            .map(|iface| deduplicate_ifaces([iface]))
+            .unwrap_or_default()
+    })
+}
+
+fn save_monitor_ifaces(ifaces: &[String]) {
+    if ifaces.len() == 1 {
+        let _ = std::fs::write(".cpe_monitor_iface", &ifaces[0]);
+    }
+    let _ = std::fs::write(".cpe_monitor_ifaces", ifaces.join("\n"));
+}
+
+fn flag_values(args: &[String], long: &str, short: &str) -> Result<Vec<String>, String> {
+    let long_flag = format!("--{long}");
+    let short_flag = format!("-{short}");
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let inline = arg
+            .strip_prefix(&format!("{long_flag}="))
+            .or_else(|| arg.strip_prefix(&format!("{short_flag}=")));
+        if let Some(value) = inline {
+            if value.trim().is_empty() {
+                return Err(format!("{long_flag} 后面缺少网卡名"));
+            }
+            values.push(value.trim().to_string());
+            index += 1;
+        } else if arg == &long_flag || arg == &short_flag {
+            let Some(value) = args.get(index + 1).filter(|value| !value.starts_with('-')) else {
+                return Err(format!("{long_flag} 后面缺少网卡名"));
+            };
+            if value.trim().is_empty() {
+                return Err(format!("{long_flag} 后面缺少网卡名"));
+            }
+            values.push(value.trim().to_string());
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(values)
 }
 
 fn print_help() {
@@ -413,10 +506,11 @@ fn help_text() -> String {
    cpe_test scan               查看本机网卡识别结果
        --prefix A.,B.
    cpe_test monitor            独立网卡速率监控 (按 Ctrl+C 停止)
-       --iface NAME / -n NAME  网卡名称 (不指定则用上次选择或交互选)
+       --iface NAME / -n NAME  网卡名称，可重复指定；不指定则交互多选
        --interval N / -i N     采样间隔秒数 (默认 1)
        --duration N / -d N     监控时长秒数 (0=不限，默认 0)
-       --csv FILE / -c FILE    输出 CSV 文件路径 (可选)
+       --csv FILE / -c FILE    总 CSV；多网卡时合并为长表 (可选)
+       --csv-dir DIR           另为每块网卡输出独立 CSV (可选)
 
 文件:
   config.json                 配置文件（可选，同目录）
@@ -521,5 +615,25 @@ mod screenshot_help_tests {
     fn help_documents_the_supported_screenshot_flag() {
         assert!(super::help_text().contains("--screenshot"));
         assert!(super::parse_flags(&["--screenshot".into()]).contains_key("screenshot"));
+    }
+
+    #[test]
+    fn monitor_accepts_repeated_long_and_short_interface_flags() {
+        let args = [
+            "--iface".into(),
+            "以太网".into(),
+            "-n".into(),
+            "Wi-Fi".into(),
+            "--iface=USB Ethernet".into(),
+        ];
+        assert_eq!(
+            super::flag_values(&args, "iface", "n").unwrap(),
+            ["以太网", "Wi-Fi", "USB Ethernet"]
+        );
+    }
+
+    #[test]
+    fn monitor_rejects_an_interface_flag_without_a_value() {
+        assert!(super::flag_values(&["--iface".into()], "iface", "n").is_err());
     }
 }

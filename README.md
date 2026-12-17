@@ -30,6 +30,11 @@
 
 结果保存在 `inner_runs/inner_*/` 下的 `report.html`、`result.json`、`summary.json`、`config.json` 与 `units.jsonl`，不进入子网 `runs`。左侧「历史」的「内环」标签可以列出历次运行、下载报告，或把当时的配置装载回内环页重新生成计划——装载配置后默认打开内环 RESUME，仍需重新预览并点击开始；隔夜的网口拓扑可能已经变了，该看到的是预览里的差异。组合场景记录保存在 `scenarios/`，在「历史」的「组合场景」标签载入子网计划与内环配置后再次执行。退出码 0 表示完成且 PASS/MEASURED（探测模式为能力探测成功），1 表示 RATE_FAIL/NOT_EVALUATED，2 表示配置、环境、取消或回收失败。内环提供自己的 HTML/JSON 与 Excel 报告；内环 RESUME 与子网 RESUME 分开计算。每单元追加 JSONL 并更新摘要；HTML/完整 JSON 在单元结束时按 30 秒间隔节流更新，收尾必写，因此运行中的下载可能落后于界面已完成数量。历史记录显示明确的收尾状态，旧记录未提供状态时显示未知。
 
+## v6.9.0
+
+- `cpe_test monitor` 支持命令行重复指定网卡或交互多选；`--csv` 保存所有网口的长表记录，`--csv-dir` 可拆分为逐网卡 CSV。
+- 多网卡采样与统计分别按各网口计算，读取错误单独记录，不会把不同网口速率相加或将错误当作零。
+
 ## v6.8.1
 
 - 无 PASS/RATE_FAIL 单元时，子网报告显示「暂无验收结论」，避免把仅测量的整轮显示为 `0/0 = 0.0%`。
@@ -828,7 +833,7 @@ CPE（Customer Premises Equipment）子网测试工具用于在**两台电脑之
 ```
 cpe_test.exe          ← 本工具（单文件）
 iperf3.exe            ← 从 iperf.fr 下载（只测 Ping/ctsTraffic 可不放）
-ctsTraffic.exe        ← v6.8.1 Windows Release 已捆绑（仅 Windows 10+）
+ctsTraffic.exe        ← v6.9.0 Windows Release 已捆绑（仅 Windows 10+）
 start_agent.bat       ← 辅测机双击
 start_ui.bat          ← 主控机双击（图形控制台，推荐）
 start_master.bat      ← 主控机双击（命令行问答式）
@@ -944,24 +949,27 @@ cpe_test scan               查看本机网卡识别结果
     --prefix A.,B.
 
 cpe_test monitor            独立网卡速率监控 (按 Ctrl+C 停止)
-    --iface NAME / -n NAME  网卡名称 (不指定则用上次选择或交互选)
+    --iface NAME / -n NAME  网卡名称，可重复指定 (不指定则交互多选)
     --interval N / -i N     采样间隔秒数 (默认 1)
     --duration N / -d N     监控时长秒数 (0=不限，默认 0)
-    --csv FILE / -c FILE    输出 CSV 文件路径 (可选)
+    --csv FILE / -c FILE    总 CSV；多网卡时写成长表 (可选)
+    --csv-dir DIR           另为每块网卡输出独立 CSV (可选)
 ```
 
 ---
 
 ## 网卡速率监控
 
-`cpe_test monitor` 是独立于子网测试的网卡速率采样工具，适合**单台电脑**单独对某个网口做实时速率观测。
+`cpe_test monitor` 是独立于子网测试的网卡速率采样工具，可在**单台电脑**上同时观测多块网卡的 RX 速率。
 
 ### 核心特性
 
 - **DU Meter 同源精度** — 走 `GetIfTable2.InOctets` (Windows) / `netstat -ibn` (macOS)，64位累计字节差值法，不丢包
 - **逐秒采样** — 可配采样间隔（1/2/5/10s），实时打印当前 Mbps
-- **自动 CSV** — 测试期间实时追加写入，Ctrl+C 结束时自动在文件顶部注入平均值/峰值等统计摘要
-- **记住上次网卡** — 第一次选完网卡后保存到 `.cpe_monitor_iface`，下次直接回车即可
+- **多网卡交互选择** — 输入 `1,3` 或 `1-3` 选择多个网口；回车沿用上次选择
+- **独立采样** — 每块网卡各自计算速率和统计，不把网卡速率相加
+- **总 CSV 与分网卡 CSV** — `--csv` 保存全部网卡的长表数据；`--csv-dir` 可同时按网卡拆分保存
+- **记住上次网卡** — 选择结果保存在 `.cpe_monitor_ifaces`，旧的单网卡记忆仍可读取
 
 ### 用法示例
 
@@ -969,10 +977,10 @@ cpe_test monitor            独立网卡速率监控 (按 Ctrl+C 停止)
 # 交互模式：列出网卡，选择后开始监控
 cpe_test monitor
 
-# 直接指定网卡，每秒采样，输出到 CSV
-cpe_test monitor -n "以太网" -c speed_log.csv
+# 同时监控多个网卡，总数据写入一个 CSV；另按网卡拆分保存
+cpe_test monitor -n "以太网" -n "Wi-Fi" -c all.csv --csv-dir monitor_logs
 
-# 每 5 秒采样一次，跑 120 秒自动停止
+# 单网卡用法保持不变
 cpe_test monitor -n "以太网" -i 5 -d 120 -c r.csv
 ```
 
@@ -995,24 +1003,23 @@ cpe_test monitor -n "以太网" -i 5 -d 120 -c r.csv
 CSV : speed_log.csv
 ```
 
-### CSV 文件格式
+### 多网卡总 CSV 格式
 
-文件顶部自动写入统计摘要（`#` 号行可被 pandas/Excel 自动跳过）：
+使用 `--csv FILE` 时，文件顶部保存每块网卡的统计摘要，数据区使用长表格式：
 
 ```csv
 # === CPE NIC Monitor Report ===
-# Interface,以太网
+# Interfaces,以太网;Wi-Fi
 # Interval,1s
 # Duration,120s
-# Average (Mbps),1685.30
-# Peak (Mbps),1750.45
+# 以太网,Samples,120,Average(Mbps),1685.30,Peak(Mbps),1750.45,Minimum(Mbps),1600.10,ReadErrors,0
 # ================================
-Time,Speed(Mbps)
-2026-08-17 12:00:01,1690.10
-2026-08-17 12:00:02,1688.50
+Time,Interface,Speed(Mbps)
+2026-08-17 12:00:01,以太网,1690.10
+2026-08-17 12:00:01,Wi-Fi,35.20
 ```
 
-时间戳带完整日期，跨天的长时间监控也能直接定位问题发生的时刻。
+时间戳带完整日期，网卡名作为数据列，便于按网卡筛选、分组绘图。指定 `--csv-dir DIR` 后会在目录中为每块网卡另写一份原有单网卡格式的 CSV。
 
 ---
 
@@ -1659,7 +1666,7 @@ cargo build --release --locked
 
 自行编译后，把 `cpe_test.exe`、启动脚本和所需吞吐工具放到两台 Windows 电脑同一目录：
 iperf3 测试需要完整的 iperf3 Windows 发行包；ctsTraffic 测试需要 `ctsTraffic.exe`。
-官方 v6.8.1 Windows Release ZIP 已捆绑固定且校验过的 ctsTraffic 2.0.4.0，但由于发行包差异不内置 iperf3。
+官方 v6.9.0 Windows Release ZIP 已捆绑固定且校验过的 ctsTraffic 2.0.4.0，但由于发行包差异不内置 iperf3。
 
 ### GitHub Actions CI
 
@@ -1682,7 +1689,7 @@ Windows ZIP 包含启动脚本、四份配置、固定 CTS 二进制和第三方
 `tar.gz` 保留 `cpe_test` 可执行位。发布作业会再次核对资产名称、数量、内部结构和哈希。
 
 仓库同时跟踪一份不含可执行程序的
-[`cpe_test-v6.8.1-windows-config-docs.zip`](dist/cpe_test-v6.8.1-windows-config-docs.zip)，
+[`cpe_test-v6.9.0-windows-config-docs.zip`](dist/cpe_test-v6.9.0-windows-config-docs.zip)，
 便于直接从 Git 下载 Windows 配置、文档和启动脚本。其 SHA-256 位于同目录的
 `.zip.sha256` 文件；CI 会逐文件确认压缩包内容与仓库源文件一致。需要开箱即用的程序、
 固定版 ctsTraffic 和许可证全集时，仍应下载上面的正式 Windows Release ZIP。
@@ -1788,4 +1795,4 @@ JSON 配置通过 `parameter_options` 设置数组：`tcp_streams`、`tcp_window
 
 内环与子网一样默认开启测试截图，可在内环打流设置中关闭（配置字段 `screenshot`，默认 `true`）。每个实际执行单元的全部流量结束并回收后，截取参与电脑的桌面一次；双向共用一张，RESUME 跳过及取消不截图。主控使用本机截图，辅测机使用已鉴权的截图接口。PNG 保存在本轮运行目录，HTML 报告内嵌截图，可单独离线查看；控制台显示保存状态或失败原因。截图失败不影响速率判定。截图对象为电脑桌面，板侧测量依据仍为采样和日志。
 
-Windows v6.8.1 正式安装包包含 `inner.example.json`，内环参数可参考该文件填写。
+Windows v6.9.0 正式安装包包含 `inner.example.json`，内环参数可参考该文件填写。

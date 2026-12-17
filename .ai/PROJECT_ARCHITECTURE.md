@@ -439,7 +439,8 @@ Windows 文本适配器：`src/cmd/ipconfig.rs` 解析中英文 `ipconfig /all`�
 ### 5.5 RX 监控
 
 - 注册表 `MonitorMgr` `src/nic/monitor.rs`：start 保存累计字节和时间，stop 用差值计算平均 Mbps，ID 为 `monN`，sweep 清理过期条目。
-- 独立连续监控选项和循环：Ctrl+C、间隔/时长、实时输出、可选 CSV。
+- 独立连续监控 `monitor::run_continuous` 使用一个采样循环轮询多块本机网卡，各自按实际采样间隔算 RX Mbps 与摘要；交互端可序号多选并记忆网卡集合，CLI 的重复 `--iface` 走 monitor 专用解析。
+- 多网卡 `--csv` 输出 `Time,Interface,Speed(Mbps)` 长表和逐网卡摘要；`--csv-dir` 额外输出每网卡独立的旧式 CSV。单网卡 `--csv` 格式保持兼容。文件名按 Windows 规则清洗并做冲突消歧。
 - CSV 摘要重写：接口、间隔、时长、平均/峰值和采样明细。
 
 ## 6. 任务构建模型与不变量
