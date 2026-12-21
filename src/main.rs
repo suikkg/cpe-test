@@ -162,6 +162,10 @@ fn real_main(args: Vec<String>) -> i32 {
             0
         }
         "monitor" => {
+            if monitor_help_requested(&args[1..]) {
+                println!("{}", monitor_help_text());
+                return 0;
+            }
             let f = parse_flags(&args[1..]);
             let (cfg, _) = config::load_config(flag_value(&f, "config").as_deref());
             let interval: u64 = f.get("interval").and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -182,6 +186,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 duration,
                 csv_path.as_deref(),
                 csv_dir.as_deref(),
+                ifaces.is_empty(),
             )
         }
         "ui" => {
@@ -250,7 +255,7 @@ fn real_main(args: Vec<String>) -> i32 {
                 }
                 "5" => {
                     let (cfg, _) = config::load_config(None);
-                    run_monitor_mode(&cfg, &[], 1, 0, None, None)
+                    run_monitor_mode(&cfg, &[], 1, 0, None, None, true)
                 }
                 _ => master::webui::run(master::webui::UiOpts {
                     bind: "127.0.0.1".into(),
@@ -279,6 +284,7 @@ fn run_monitor_mode(
     duration: u64,
     csv_path: Option<&str>,
     csv_dir: Option<&str>,
+    prompt_csv_path: bool,
 ) -> i32 {
     let ifaces: Vec<String> = if !iface_overrides.is_empty() {
         let selected = deduplicate_ifaces(iface_overrides.iter().cloned());
@@ -331,11 +337,7 @@ fn run_monitor_mode(
         } else {
             saved_indices
         };
-        let default_names = default_indices
-            .iter()
-            .map(|index| ifs[*index].name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let default_names = interface_names_for_one_based_indices(ifs, &default_indices).join(", ");
         let selected_indices = loop {
             let choice = ask(&format!(
                 "选择网卡序号（如 1,3 或 1-3；a=全部；回车={default_names}）: "
@@ -362,6 +364,14 @@ fn run_monitor_mode(
         selected
     };
 
+    let prompted_csv_path = if monitor_csv_prompt_requested(prompt_csv_path, csv_path, csv_dir) {
+        let path = ask("CSV 保存路径（回车则不保存）: ");
+        optional_csv_path_from_prompt(&path)
+    } else {
+        None
+    };
+    let csv_path = csv_path.or(prompted_csv_path.as_deref());
+
     if let Err(e) = nic::monitor::run_continuous(&nic::monitor::ContinuousOpts {
         ifaces: &ifaces,
         interval_secs: interval,
@@ -373,6 +383,18 @@ fn run_monitor_mode(
         return 1;
     }
     0
+}
+
+fn monitor_help_text() -> &'static str {
+    "用法: cpe_test monitor [选项]\n\
+     独立网卡速率监控；未指定网卡时交互多选。\n\
+     交互选完网卡后输入 CSV 保存路径，回车则不保存。\n\
+     -n, --iface NAME       网卡名称，可重复指定\n\
+     -i, --interval N       采样间隔秒数（默认 1）\n\
+     -d, --duration N       监控时长秒数（0=不限，默认 0）\n\
+     -c, --csv FILE         保存总 CSV；交互模式可输入保存路径\n\
+         --csv-dir DIR      另按网卡输出独立 CSV\n\
+     -h, --help             显示此帮助"
 }
 
 fn deduplicate_ifaces(ifaces: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -388,6 +410,34 @@ fn deduplicate_ifaces(ifaces: impl IntoIterator<Item = String>) -> Vec<String> {
         }
     }
     out
+}
+
+fn interface_names_for_one_based_indices<'a>(
+    ifs: &'a [crate::protocol::NicInfo],
+    indices: &[usize],
+) -> Vec<&'a str> {
+    indices
+        .iter()
+        .filter_map(|index| index.checked_sub(1).and_then(|i| ifs.get(i)))
+        .map(|nic| nic.name.as_str())
+        .collect()
+}
+
+fn monitor_help_requested(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
+fn monitor_csv_prompt_requested(
+    needs_interface_selection: bool,
+    csv_path: Option<&str>,
+    csv_dir: Option<&str>,
+) -> bool {
+    needs_interface_selection && csv_path.is_none() && csv_dir.is_none()
+}
+
+fn optional_csv_path_from_prompt(path: &str) -> Option<String> {
+    let path = path.trim();
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 fn load_monitor_ifaces() -> Vec<String> {
@@ -509,8 +559,9 @@ fn help_text() -> String {
        --iface NAME / -n NAME  网卡名称，可重复指定；不指定则交互多选
        --interval N / -i N     采样间隔秒数 (默认 1)
        --duration N / -d N     监控时长秒数 (0=不限，默认 0)
-       --csv FILE / -c FILE    总 CSV；多网卡时合并为长表 (可选)
+       --csv FILE / -c FILE    总 CSV；交互选择后可输入保存路径
        --csv-dir DIR           另为每块网卡输出独立 CSV (可选)
+       -h / --help             显示 monitor 命令帮助
 
 文件:
   config.json                 配置文件（可选，同目录）
@@ -635,5 +686,50 @@ mod screenshot_help_tests {
     #[test]
     fn monitor_rejects_an_interface_flag_without_a_value() {
         assert!(super::flag_values(&["--iface".into()], "iface", "n").is_err());
+    }
+
+    #[test]
+    fn monitor_one_based_default_selection_handles_a_single_interface() {
+        let ifs = [crate::protocol::NicInfo {
+            name: "RNDIS Ethernet".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            super::interface_names_for_one_based_indices(&ifs, &[1]),
+            ["RNDIS Ethernet"]
+        );
+        assert!(super::interface_names_for_one_based_indices(&ifs, &[0, 2]).is_empty());
+    }
+
+    #[test]
+    fn monitor_help_flag_is_handled_by_the_monitor_command() {
+        assert!(super::monitor_help_requested(&["-h".into()]));
+        assert!(super::monitor_help_requested(&["--help".into()]));
+        assert!(!super::monitor_help_requested(&[
+            "--interval".into(),
+            "2".into()
+        ]));
+        assert!(super::monitor_help_text().contains("CSV 保存路径"));
+    }
+
+    #[test]
+    fn monitor_interactive_csv_path_is_optional_and_skips_explicit_outputs() {
+        assert!(super::monitor_csv_prompt_requested(true, None, None));
+        assert!(!super::monitor_csv_prompt_requested(
+            true,
+            Some("all.csv"),
+            None
+        ));
+        assert!(!super::monitor_csv_prompt_requested(
+            true,
+            None,
+            Some("per-nic")
+        ));
+        assert!(!super::monitor_csv_prompt_requested(false, None, None));
+        assert_eq!(
+            super::optional_csv_path_from_prompt("  rates.csv  "),
+            Some("rates.csv".into())
+        );
+        assert_eq!(super::optional_csv_path_from_prompt("  "), None);
     }
 }

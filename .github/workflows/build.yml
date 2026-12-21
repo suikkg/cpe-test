@@ -671,17 +671,17 @@ jobs:
           # 版本号手写，跟着 release: 提交一起改（见上面 files: 那样短的输入
           # 才可以用表达式）。
           body: |
-            cpe_test v6.9.0 命令行 monitor 多网卡采样与 CSV 记录。
+            cpe_test v6.9.1 修复命令行 monitor 的单网卡交互崩溃，并支持交互选择 CSV 保存路径。
 
             ## 更新内容
 
-            - 命令行 monitor 支持重复指定多块网卡，交互模式支持序号多选并记忆网卡集合。
-            - 多网卡总 CSV 使用长表格式，便于按网卡筛选和绘图；`--csv-dir` 可另存逐网卡 CSV。
-            - 每块网卡独立采样、统计平均/峰值/最低值和读取错误，不混加不同接口速率。
+            - 修复交互默认网卡序号误作数组下标导致的越界；`monitor -h` / `--help` 显示对应帮助。
+            - 交互选完网卡后可输入总 CSV 保存路径，回车不保存；显式 `--csv` / `--csv-dir` 不触发额外询问。
+            - 保留多网卡独立采样、总表长格式与逐网卡 CSV 记录。
 
             ## 验证与范围
 
-            执行 Rust 全量测试、原生及 Windows MSVC 全目标严格 Clippy、前端 570 项单测、构建/产物校验与 Chromium 29 项回归；多网卡路径由 Rust 单测覆盖。
+            执行 Rust 全量测试、原生及 Windows MSVC 全目标严格 Clippy、前端单测、构建/产物校验与 Chromium 回归；新增单网卡序号边界和 monitor 帮助参数回归测试。
 
             主控和辅测机请使用同一版本。Windows 包包含 ctsTraffic 2.0.4.0；iperf3、内环所需 adb 和板侧 iperf3 按包内说明准备。三个归档的 SHA-256 见 SHA256SUMS。
           files: |
